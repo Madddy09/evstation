@@ -1,18 +1,16 @@
 gmail login: adibhalerao84@gmail.com
 password Aladdin@12
 
-user and owner you create accounts
+user and owner you create accounts 
 
-# .env.example rename to .env
 
-# setup
+steup project
 
-open to terminal
+Two terminal 
 
-# first terminal cd frontend
-
+cd frontend
 npm run dev
 
-# second terminal cd backend
-
+cd backend
 npm run dev
+

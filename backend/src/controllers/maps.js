@@ -62,185 +62,131 @@ function deduplicateStations(stations) {
 }
 
 // ✅ ENHANCED: Smart Firebase fetcher with proper deduplication
+// Stronger Firestore search with text matches and optional geo prefilter.
+// Requires Firestore v8 compat or v9 namespaced db.collection / db.collectionGroup to exist.
 async function fetchStationsFromFirestore(q, opts = {}) {
     if (!db) {
         console.warn("maps.search: Firestore db not initialized");
         return [];
     }
 
-    const { lat, lng, radius } = opts;
-    const hasGeo = lat != null && lng != null && radius != null && radius > 0;
-    const qLower = String(q || "").toLowerCase();
+    const { lat, lng, radius } = opts || {};
+    const hasGeo = Number.isFinite(lat) && Number.isFinite(lng) && Number.isFinite(radius) && radius > 0;
+    const qLower = String(q || "").trim().toLowerCase();
 
     console.log(`🔍 Firebase search: q="${qLower}", hasGeo=${hasGeo}, lat=${lat}, lng=${lng}, radius=${radius}`);
 
-    let allDocs = [];
-    const fetchedIds = new Set(); // Track document IDs to avoid duplicates
+    const fetchedIds = new Set();
+    const results = [];
 
-    // ✅ STRATEGY: Fetch from top-level collections first, then collection groups
-    const collections = [
-        { name: 'ev_bunks', type: 'top-level' },
-        { name: 'stations', type: 'top-level' }
+    // Helpers
+    const norm = (v) => String(v ?? "").trim().toLowerCase();
+    const matchText = (docData) => {
+        if (!qLower) return true; // if no query, include all
+        // Try common fields
+        const fields = [
+            docData.name,
+            docData.title,
+            docData.displayName,
+            docData.address,
+            docData.city,
+            docData.state,
+            docData.metadata?.city,
+            docData.metadata?.address,
+            docData.locationName,
+        ];
+        // Also check connectors array types if present
+        if (Array.isArray(docData.connectors)) {
+            for (const c of docData.connectors) {
+                fields.push(c?.type, c?.standard);
+            }
+        }
+        // Join and test
+        return fields.some((f) => norm(f).includes(qLower));
+    };
+
+    const toKm = (lat1, lon1, lat2, lon2) => {
+        const R = 6371;
+        const dLat = ((lat2 - lat1) * Math.PI) / 180;
+        const dLon = ((lon2 - lon1) * Math.PI) / 180;
+        const a =
+            Math.sin(dLat / 2) ** 2 +
+            Math.cos((lat1 * Math.PI) / 180) *
+            Math.cos((lat2 * Math.PI) / 180) *
+            Math.sin(dLon / 2) ** 2;
+        return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+    };
+
+    const matchGeo = (docData) => {
+        if (!hasGeo) return true;
+        const dLat = docData.lat ?? docData.latitude ?? docData.location?.lat ?? docData.coordinates?.lat;
+        const dLng = docData.lng ?? docData.longitude ?? docData.location?.lng ?? docData.coordinates?.lng;
+        if (!Number.isFinite(dLat) || !Number.isFinite(dLng)) return false;
+        return toKm(lat, lng, dLat, dLng) <= radius;
+    };
+
+    const pushUnique = (doc, source) => {
+        if (!doc) return;
+        const id = doc.id || doc._id || doc.__id || `${source}-${Math.random().toString(36).slice(2, 9)}`;
+        if (fetchedIds.has(id)) return;
+        fetchedIds.add(id);
+        results.push({ id, _source: source, ...doc });
+    };
+
+    // 1) Top-level collections
+    const topLevelCollections = [
+        { name: "ev_bunks", source: "ev_bunks/top" },
+        { name: "stations", source: "stations/top" },
     ];
 
-    // 1) Fetch from top-level collections
-    for (const { name, type } of collections) {
+    for (const { name, source } of topLevelCollections) {
         try {
             const snap = await db.collection(name).limit(1000).get();
-            let newDocs = 0;
-
-            snap.docs.forEach(doc => {
-                if (!fetchedIds.has(doc.id)) {
-                    fetchedIds.add(doc.id);
-                    allDocs.push({
-                        id: doc.id,
-                        collection: name,
-                        type: type,
-                        ...doc.data()
-                    });
-                    newDocs++;
+            let added = 0;
+            snap.docs.forEach((d) => {
+                const data = d.data() || {};
+                const candidate = { ...data, id: d.id, collection: name };
+                if (matchText(candidate) && matchGeo(candidate)) {
+                    pushUnique(candidate, source);
+                    added++;
                 }
             });
-
-            console.log(`📊 ${name} (${type}): ${newDocs} new documents (${snap.size} total)`);
+            console.log(`📊 ${name}: considered=${snap.size}, matched=${added}`);
         } catch (e) {
             console.warn(`fetch "${name}" failed:`, e.message);
         }
     }
 
-    // 2) Fetch from collection groups (subcollections under owners/*)
-    const collectionGroups = [
-        { name: 'ev_bunks', type: 'collection-group' },
-        { name: 'stations', type: 'collection-group' }
+    // 2) Collection group queries (if subcollections exist)
+    const groupTargets = [
+        { group: "ev_bunks", source: "ev_bunks/group" },
+        { group: "stations", source: "stations/group" },
     ];
 
-    for (const { name, type } of collectionGroups) {
+    for (const { group, source } of groupTargets) {
+        if (!db.collectionGroup) continue;
         try {
-            const snap = await db.collectionGroup(name).limit(1000).get();
-            let newDocs = 0;
-
-            snap.docs.forEach(doc => {
-                // Use full path as ID for collection group docs to avoid conflicts
-                const fullId = doc.ref.path;
-                if (!fetchedIds.has(fullId)) {
-                    fetchedIds.add(fullId);
-                    allDocs.push({
-                        id: fullId,
-                        docId: doc.id,
-                        collection: name,
-                        type: type,
-                        ...doc.data()
-                    });
-                    newDocs++;
+            const snap = await db.collectionGroup(group).limit(1000).get();
+            let added = 0;
+            snap.docs.forEach((d) => {
+                const data = d.data() || {};
+                const candidate = { ...data, id: d.id, collectionGroup: group };
+                if (matchText(candidate) && matchGeo(candidate)) {
+                    pushUnique(candidate, source);
+                    added++;
                 }
             });
-
-            console.log(`📊 ${name} (${type}): ${newDocs} new documents (${snap.size} total)`);
+            console.log(`📚 group:${group}: considered=${snap.size}, matched=${added}`);
         } catch (e) {
-            console.warn(`collectionGroup(${name}) skipped:`, e.message);
+            // Many projects won’t have matching group paths; log quietly
+            console.info(`collectionGroup "${group}" skipped:`, e.message);
         }
     }
 
-    console.log(`📊 Firebase total documents before filtering: ${allDocs.length}`);
-
-    // 3) Text filtering
-    if (!hasGeo && qLower) {
-        allDocs = allDocs.filter((s) => {
-            const name = String(s.name || s.metadata?.name || "").toLowerCase();
-            const addr = String(s.address || s.metadata?.address || "").toLowerCase();
-            const city = String(s.city || s.metadata?.city || "").toLowerCase();
-            const area = String(s.area || s.metadata?.area || "").toLowerCase();
-
-            return (
-                name.includes(qLower) ||
-                addr.includes(qLower) ||
-                city.includes(qLower) ||
-                area.includes(qLower) ||
-                name.startsWith(qLower) ||
-                city.startsWith(qLower)
-            );
-        });
-        console.log(`📊 After text filter: ${allDocs.length} documents`);
-    }
-
-    // 4) Normalize coordinates and filter invalid ones
-    const getLatLng = (s) => {
-        const num = (v) =>
-            v === undefined || v === null || v === "" ? undefined : Number(v);
-
-        const loc = s.location || s.coordinates || s.geo || s.meta?.location || s.metadata?.location;
-
-        const lat1 = num(loc?.lat ?? loc?.latitude);
-        const lng1 = num(loc?.lng ?? loc?.lon ?? loc?.longitude);
-        const lat2 = num(s.latitude ?? s.lat);
-        const lng2 = num(s.longitude ?? s.lng ?? s.lon);
-
-        const LAT = Number.isFinite(lat1) ? lat1 : lat2;
-        const LNG = Number.isFinite(lng1) ? lng1 : lng2;
-        return { lat: LAT, lng: LNG };
-    };
-
-    let mapped = allDocs
-        .map((s) => {
-            const { lat: LAT, lng: LNG } = getLatLng(s);
-
-            // Skip documents without valid coordinates
-            if (!Number.isFinite(LAT) || !Number.isFinite(LNG)) {
-                return null;
-            }
-
-            return {
-                id: s.docId || s.id,
-                name: s.name || s.metadata?.name || "EV Station",
-                latitude: LAT,
-                longitude: LNG,
-                address: s.address || s.metadata?.address ||
-                    [s.area || s.metadata?.area, s.city || s.metadata?.city]
-                        .filter(Boolean)
-                        .join(", ") || "Address not available",
-                collection: s.collection,
-                type: s.type,
-                // Include additional metadata
-                status: s.status || 'active',
-                city: s.city || s.metadata?.city,
-                area: s.area || s.metadata?.area,
-                ownerId: s.ownerId || 'unknown'
-            };
-        })
-        .filter(x => x !== null); // Remove invalid entries
-
-    console.log(`📊 After coordinate normalization: ${mapped.length} valid stations`);
-
-    // 5) ✅ CRITICAL: Apply deduplication BEFORE geo filtering
-    mapped = deduplicateStations(mapped);
-
-    // 6) Geo radius filtering (after deduplication)
-    if (hasGeo && mapped.length > 0) {
-        const center = { lat, lng };
-        const km = radius > 1000 ? radius / 1000 : radius;
-
-        mapped = mapped.filter((p) => {
-            const d = haversineKm(center, { lat: p.latitude, lng: p.longitude });
-            return d <= km;
-        });
-
-        console.log(`📊 After geo filter: ${mapped.length} stations within ${km}km`);
-    }
-
-    // 7) Sort by distance if geo coordinates provided
-    if (hasGeo && mapped.length > 0) {
-        const center = { lat, lng };
-        mapped = mapped
-            .map(station => ({
-                ...station,
-                distance: haversineKm(center, { lat: station.latitude, lng: station.longitude })
-            }))
-            .sort((a, b) => a.distance - b.distance);
-    }
-
-    console.log(`✅ Final result: ${mapped.length} unique stations`);
-    return mapped;
+    console.log(`✅ Final unique stations: ${results.length}`);
+    return results;
 }
+
 
 // ----------------- controllers -----------------
 
